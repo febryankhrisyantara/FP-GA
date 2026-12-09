@@ -1,13 +1,12 @@
-import tkinter as tk
-from tkinter import ttk, messagebox
 import random
 import math
 from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
+from nicegui import ui, run
 
 # ==============================================================================
-# 1. KONFIGURASI DATASET & ATURAN DASAR
+# 1. KONFIGURASI DATASET & ATURAN PENJADWALAN
 # ==============================================================================
 FILE_DOSEN = "dosen_2.xlsx"
 FILE_MAHASISWA = "mahasiswa_2.xlsx"
@@ -19,15 +18,17 @@ JAM_MULAI_HARIAN = "08:00"
 DURASI_KELOMPOK_MENIT = 90
 DURASI_INDIVIDU_MENIT = 45
 
-PENALTY_UNAVAILABLE = 1000.0
-PENALTY_OVER_DAILY_LIMIT = 500.0
-PENALTY_EXAMINER_BALANCE = 25.0
-PENALTY_GROUP_CLUMPING = 15.0
-PENALTY_CONSECUTIVE_DOSEN = 5.0
+# Bobot Penalti (Hard Constraint jauh lebih besar dari Soft Constraint)
+PENALTY_UNAVAILABLE = 100000.0     # Hard: Dosen bertugas saat tidak tersedia
+PENALTY_OVER_DAILY_LIMIT = 50000.0 # Hard: Dosen bertugas > 2 sesi dalam 1 hari
+PENALTY_LATE_DAY = 500.0           # Prioritas tinggi agar selesai di Hari 1-10 jika memungkinkan
+PENALTY_EXAMINER_BALANCE = 25.0    # Soft: Ketimpangan jumlah menguji antar dosen
+PENALTY_GROUP_CLUMPING = 15.0      # Soft: Lebih dari 1 sesi kelompok di hari yang sama
+PENALTY_CONSECUTIVE_DOSEN = 5.0    # Soft: Dosen bertugas 2 sesi berturut-turut
 
 
 # ==============================================================================
-# 2. FUNGSI LOAD DATA & ENGINE GENETIC ALGORITHM
+# 2. LOAD DATA & ENGINE GENETIC ALGORITHM (ELASTIS HINGGA 15 HARI)
 # ==============================================================================
 def load_data():
     df_dosen = pd.read_excel(FILE_DOSEN)
@@ -83,62 +84,162 @@ def load_data():
     return dosen_codes, kode_to_nama, sessions, unique_dates
 
 
-def pick_valid_examiners(pembimbing, dosen_codes, hari_ke, sesi_ke, unavailable_set):
-    kandidat = [d for d in dosen_codes if d != pembimbing]
-    avail_kandidat = [d for d in kandidat if (d, hari_ke, sesi_ke) not in unavailable_set]
-    if len(avail_kandidat) >= 2:
-        kandidat = avail_kandidat
-    return tuple(random.sample(kandidat, 2))
+def get_slot_info(slot_idx):
+    hari_ke = (slot_idx // MAX_SESI_PER_HARI) + 1
+    sesi_ke = (slot_idx % MAX_SESI_PER_HARI) + 1
+    return hari_ke, sesi_ke
 
 
-def create_individual(sessions, dosen_codes, unavailable_set):
+def pick_valid_examiners(pembimbing, dosen_codes, hari_ke, sesi_ke, unavailable_set, current_pair=None):
+    """Memilih 2 dosen penguji yang bukan pembimbing DAN tersedia di (hari_ke, sesi_ke)."""
+    kandidat_tersedia = [
+        d for d in dosen_codes
+        if d != pembimbing and (d, hari_ke, sesi_ke) not in unavailable_set
+    ]
+
+    if current_pair is not None:
+        p1, p2 = current_pair
+        if p1 in kandidat_tersedia and p2 in kandidat_tersedia and p1 != p2:
+            return (p1, p2)
+        if p1 in kandidat_tersedia and len(kandidat_tersedia) >= 2:
+            sisa = [d for d in kandidat_tersedia if d != p1]
+            return (p1, random.choice(sisa))
+        if p2 in kandidat_tersedia and len(kandidat_tersedia) >= 2:
+            sisa = [d for d in kandidat_tersedia if d != p2]
+            return (random.choice(sisa), p2)
+
+    if len(kandidat_tersedia) >= 2:
+        return tuple(random.sample(kandidat_tersedia, 2))
+
+    fallback = [d for d in dosen_codes if d != pembimbing]
+    return tuple(random.sample(fallback, 2))
+
+
+def repair_chromosome(individual, sessions, dosen_codes, unavailable_set):
+    """
+    Memperbaiki kromosom secara langsung agar TIDAK ADA dosen (pembimbing maupun penguji)
+    yang ditempatkan pada slot waktu yang diblokir di unavailable_set (termasuk slot Hari 11-15).
+    """
+    order = individual["order"]
+    examiners = individual["examiners"]
+    total_slots = len(order)
     num_sessions = len(sessions)
-    order = list(range(num_sessions))
-    random.shuffle(order)
+
+    # 1. Perbaiki posisi sesi jika Dosen Pembimbing-nya berhalangan di slot tersebut
+    for slot_idx in range(total_slots):
+        sess_idx = order[slot_idx]
+        if sess_idx >= num_sessions:  # Slot kosong (dummy)
+            continue
+
+        hari_ke, sesi_ke = get_slot_info(slot_idx)
+        pemb = sessions[sess_idx]["pembimbing"]
+
+        if (pemb, hari_ke, sesi_ke) in unavailable_set:
+            valid_targets = []
+            # Prioritaskan swap ke slot kosong yang tersedia atau tukar 2 arah yang aman
+            for target_idx in range(total_slots):
+                if target_idx == slot_idx:
+                    continue
+                t_hari, t_sesi = get_slot_info(target_idx)
+                t_sess_idx = order[target_idx]
+
+                if (pemb, t_hari, t_sesi) not in unavailable_set:
+                    if t_sess_idx >= num_sessions:
+                        valid_targets.append(target_idx)
+                    else:
+                        t_pemb = sessions[t_sess_idx]["pembimbing"]
+                        if (t_pemb, hari_ke, sesi_ke) not in unavailable_set:
+                            valid_targets.append(target_idx)
+
+            if not valid_targets:
+                for target_idx in range(total_slots):
+                    if target_idx == slot_idx:
+                        continue
+                    t_hari, t_sesi = get_slot_info(target_idx)
+                    if (pemb, t_hari, t_sesi) not in unavailable_set:
+                        valid_targets.append(target_idx)
+
+            if valid_targets:
+                # Urutkan target agar lebih memprioritaskan slot hari yang lebih awal
+                valid_targets.sort()
+                top_candidates = valid_targets[:max(1, len(valid_targets) // 2)]
+                chosen_target = random.choice(top_candidates)
+                order[slot_idx], order[chosen_target] = order[chosen_target], order[slot_idx]
+
+    # 2. Pastikan seluruh pasangan penguji di setiap sesi aktif valid & tersedia
+    for slot_idx in range(total_slots):
+        sess_idx = order[slot_idx]
+        if sess_idx >= num_sessions:
+            continue
+
+        hari_ke, sesi_ke = get_slot_info(slot_idx)
+        pemb = sessions[sess_idx]["pembimbing"]
+        examiners[sess_idx] = pick_valid_examiners(
+            pemb, dosen_codes, hari_ke, sesi_ke, unavailable_set, current_pair=examiners[sess_idx]
+        )
+
+
+def create_individual(sessions, dosen_codes, unavailable_set, total_days):
+    num_sessions = len(sessions)
+    total_slots = total_days * MAX_SESI_PER_HARI
+
+    # Indeks 0..39 = sesi sidang nyata; indeks 40..59 = slot kosong cadangan
+    # Mulai murni dari Hari 1-10 tanpa mengacak ke Hari 11-15 di awal
+    early_slots = list(range(num_sessions))
+    random.shuffle(early_slots)
+    late_slots = list(range(num_sessions, total_slots))
+
+    order = early_slots + late_slots
 
     examiners = [None] * num_sessions
-    for slot_idx, sess_idx in enumerate(order):
-        hari_ke = (slot_idx // MAX_SESI_PER_HARI) + 1
-        sesi_ke = (slot_idx % MAX_SESI_PER_HARI) + 1
-        pembimbing = sessions[sess_idx]["pembimbing"]
-        examiners[sess_idx] = pick_valid_examiners(
-            pembimbing, dosen_codes, hari_ke, sesi_ke, unavailable_set
-        )
-    return {"order": order, "examiners": examiners}
+    ind = {"order": order, "examiners": examiners}
+    repair_chromosome(ind, sessions, dosen_codes, unavailable_set)
+    return ind
 
 
-def evaluate_fitness(individual, sessions, dosen_codes, unavailable_set):
+def evaluate_fitness(individual, sessions, dosen_codes, unavailable_set, total_days):
     order = individual["order"]
     examiners = individual["examiners"]
     num_sessions = len(sessions)
-    total_days = math.ceil(num_sessions / MAX_SESI_PER_HARI)
+    min_ideal_days = math.ceil(num_sessions / MAX_SESI_PER_HARI)  # 10 hari
 
     penalty = 0.0
+    hard_violations = 0
     examiner_counts = {d: 0 for d in dosen_codes}
     target_examiner = (num_sessions * 2) / len(dosen_codes)
 
     for day_idx in range(total_days):
         hari_ke = day_idx + 1
         start = day_idx * MAX_SESI_PER_HARI
-        end = min(start + MAX_SESI_PER_HARI, num_sessions)
+        end = start + MAX_SESI_PER_HARI
         day_slots = order[start:end]
 
         daily_dosen_sessions = {d: [] for d in dosen_codes}
         group_count_today = 0
+        active_pos_in_day = 0
 
         for pos_in_day, sess_idx in enumerate(day_slots):
-            sesi_ke = pos_in_day + 1
+            if sess_idx >= num_sessions:
+                continue  # Lewati slot kosong
+
+            active_pos_in_day += 1
+            slot_pos_idx = pos_in_day + 1
             sess = sessions[sess_idx]
             pemb = sess["pembimbing"]
             p1, p2 = examiners[sess_idx]
+
+            # Penalti besar jika melewati hari ke-10 (agar tetap selesai dalam 10 hari bila tidak terpaksa)
+            if hari_ke > min_ideal_days:
+                penalty += (hari_ke - min_ideal_days) * PENALTY_LATE_DAY
 
             if sess["tipe"] == "Kelompok":
                 group_count_today += 1
 
             for d in (pemb, p1, p2):
-                daily_dosen_sessions[d].append(sesi_ke)
-                if (d, hari_ke, sesi_ke) in unavailable_set:
+                daily_dosen_sessions[d].append(active_pos_in_day)
+                if (d, hari_ke, slot_pos_idx) in unavailable_set:
                     penalty += PENALTY_UNAVAILABLE
+                    hard_violations += 1
 
             examiner_counts[p1] += 1
             examiner_counts[p2] += 1
@@ -148,7 +249,9 @@ def evaluate_fitness(individual, sessions, dosen_codes, unavailable_set):
 
         for d, s_list in daily_dosen_sessions.items():
             if len(s_list) > 2:
-                penalty += (len(s_list) - 2) * PENALTY_OVER_DAILY_LIMIT
+                excess = len(s_list) - 2
+                penalty += excess * PENALTY_OVER_DAILY_LIMIT
+                hard_violations += excess
             for i in range(len(s_list) - 1):
                 if s_list[i + 1] - s_list[i] == 1:
                     penalty += PENALTY_CONSECUTIVE_DOSEN
@@ -156,7 +259,7 @@ def evaluate_fitness(individual, sessions, dosen_codes, unavailable_set):
     for d, count in examiner_counts.items():
         penalty += abs(count - target_examiner) * PENALTY_EXAMINER_BALANCE
 
-    return 1.0 / (1.0 + penalty), penalty
+    return 1.0 / (1.0 + penalty), penalty, hard_violations
 
 
 def tournament_selection(population, fitnesses, k=3):
@@ -169,8 +272,9 @@ def order_crossover(parent1, parent2):
     size = len(parent1["order"])
     a, b = sorted(random.sample(range(size), 2))
     child_order = [-1] * size
+    segment = set(parent1["order"][a:b])
     child_order[a:b] = parent1["order"][a:b]
-    p2_rem = [item for item in parent2["order"] if item not in child_order[a:b]]
+    p2_rem = [item for item in parent2["order"] if item not in segment]
 
     ptr = 0
     for i in range(size):
@@ -178,50 +282,61 @@ def order_crossover(parent1, parent2):
             child_order[i] = p2_rem[ptr]
             ptr += 1
 
+    num_sessions = len(parent1["examiners"])
     child_examiners = [
         parent1["examiners"][i] if random.random() < 0.5 else parent2["examiners"][i]
-        for i in range(size)
+        for i in range(num_sessions)
     ]
     return {"order": child_order, "examiners": child_examiners}
 
 
 def mutate(individual, sessions, dosen_codes, unavailable_set, mutation_rate=0.25):
-    size = len(individual["order"])
+    total_slots = len(individual["order"])
+    num_sessions = len(sessions)
+
     if random.random() < mutation_rate:
-        i, j = random.sample(range(size), 2)
+        # Jika tidak ada batasan ketidaktersediaan, batasi swap di 40 slot pertama (Hari 1-10)
+        swap_limit = num_sessions if not unavailable_set else total_slots
+        i, j = random.sample(range(swap_limit), 2)
         individual["order"][i], individual["order"][j] = (
             individual["order"][j],
             individual["order"][i],
         )
+
     if random.random() < mutation_rate:
-        sess_idx = random.randrange(size)
+        sess_idx = random.randrange(num_sessions)
         slot_idx = individual["order"].index(sess_idx)
-        hari_ke = (slot_idx // MAX_SESI_PER_HARI) + 1
-        sesi_ke = (slot_idx % MAX_SESI_PER_HARI) + 1
+        hari_ke, sesi_ke = get_slot_info(slot_idx)
         pembimbing = sessions[sess_idx]["pembimbing"]
         individual["examiners"][sess_idx] = pick_valid_examiners(
-            pembimbing, dosen_codes, hari_ke, sesi_ke, unavailable_set
+            pembimbing, dosen_codes, hari_ke, sesi_ke, unavailable_set, current_pair=None
         )
+
+    repair_chromosome(individual, sessions, dosen_codes, unavailable_set)
 
 
 def optimize_schedule(dosen_codes, kode_to_nama, sessions, unique_dates, unavailable_set, pop_size=120, generations=500):
     num_sessions = len(sessions)
-    population = [create_individual(sessions, dosen_codes, unavailable_set) for _ in range(pop_size)]
+    total_days = len(unique_dates)  # 15 hari penuh dari dataset slot_waktu_2.xlsx
+    population = [create_individual(sessions, dosen_codes, unavailable_set, total_days) for _ in range(pop_size)]
 
     best_individual = None
     best_fitness = -1.0
     best_penalty = float("inf")
+    best_hard_violations = 999
     stopped_gen = generations
 
     for gen in range(generations):
-        evaluated = [evaluate_fitness(ind, sessions, dosen_codes, unavailable_set) for ind in population]
+        evaluated = [evaluate_fitness(ind, sessions, dosen_codes, unavailable_set, total_days) for ind in population]
         fitnesses = [ev[0] for ev in evaluated]
         penalties = [ev[1] for ev in evaluated]
+        hard_viols = [ev[2] for ev in evaluated]
 
         gen_best_idx = int(np.argmax(fitnesses))
         if fitnesses[gen_best_idx] > best_fitness:
             best_fitness = fitnesses[gen_best_idx]
             best_penalty = penalties[gen_best_idx]
+            best_hard_violations = hard_viols[gen_best_idx]
             best_individual = {
                 "order": population[gen_best_idx]["order"][:],
                 "examiners": population[gen_best_idx]["examiners"][:],
@@ -242,6 +357,7 @@ def optimize_schedule(dosen_codes, kode_to_nama, sessions, unique_dates, unavail
             p2 = tournament_selection(population, fitnesses)
             if random.random() < 0.85:
                 child = order_crossover(p1, p2)
+                repair_chromosome(child, sessions, dosen_codes, unavailable_set)
             else:
                 child = {"order": p1["order"][:], "examiners": p1["examiners"][:]}
             mutate(child, sessions, dosen_codes, unavailable_set, 0.25)
@@ -249,38 +365,45 @@ def optimize_schedule(dosen_codes, kode_to_nama, sessions, unique_dates, unavail
 
         population = next_population
 
-    # Susun baris tabel jadwal
+    # Susun baris tabel jadwal (lewati slot kosong >= num_sessions)
     schedule_rows = []
-    total_days = math.ceil(num_sessions / MAX_SESI_PER_HARI)
+    days_used_set = set()
 
     for day_idx in range(total_days):
         hari_ke = day_idx + 1
         date_info = unique_dates.iloc[day_idx]
-        tanggal_str = pd.to_datetime(date_info["tanggal"]).strftime("%Y-%m-%d")
+        tanggal_str = pd.to_datetime(date_info["tanggal"]).strftime("%d %b %Y")
         nama_hari = str(date_info["hari"]).capitalize()
         current_time = datetime.strptime(JAM_MULAI_HARIAN, "%H:%M")
 
         start = day_idx * MAX_SESI_PER_HARI
-        end = min(start + MAX_SESI_PER_HARI, num_sessions)
+        end = start + MAX_SESI_PER_HARI
 
-        for pos_in_day, sess_idx in enumerate(best_individual["order"][start:end]):
-            sesi_ke = pos_in_day + 1
+        sesi_counter_today = 0
+        for slot_offset, sess_idx in enumerate(best_individual["order"][start:end]):
+            if sess_idx >= num_sessions:
+                continue  # Abaikan slot cadangan yang tidak terpakai
+
+            sesi_counter_today += 1
+            slot_ke_harian = slot_offset + 1
+            days_used_set.add(hari_ke)
+
             sess = sessions[sess_idx]
             p1, p2 = best_individual["examiners"][sess_idx]
             end_time = current_time + timedelta(minutes=sess["durasi"])
 
             schedule_rows.append({
-                "hari_ke": f"Hari {hari_ke}",
+                "id": sess["id_sesi"],
+                "hari_ke": hari_ke,
                 "tanggal": f"{nama_hari}, {tanggal_str}",
-                "sesi": f"Sesi {sesi_ke}",
+                "sesi": f"Sesi {sesi_counter_today} (Slot {slot_ke_harian})",
                 "waktu": f"{current_time.strftime('%H:%M')} - {end_time.strftime('%H:%M')}",
                 "durasi": f"{sess['durasi']} mnt",
                 "jenis": sess["tipe"],
                 "mahasiswa": sess["peserta"],
-                "pembimbing": f"{sess['pembimbing']} - {kode_to_nama[sess['pembimbing']]}",
-                "penguji_1": f"{p1} - {kode_to_nama[p1]}",
-                "penguji_2": f"{p2} - {kode_to_nama[p2]}",
-                "raw_hari": hari_ke,
+                "pembimbing": f"{sess['pembimbing']} ({kode_to_nama[sess['pembimbing']]})",
+                "penguji_1": f"{p1} ({kode_to_nama[p1]})",
+                "penguji_2": f"{p2} ({kode_to_nama[p2]})",
                 "raw_dosen": [sess["pembimbing"], p1, p2],
             })
             current_time = end_time
@@ -298,301 +421,280 @@ def optimize_schedule(dosen_codes, kode_to_nama, sessions, unique_dates, unavail
             "total": jml_bimbing + jml_uji,
         })
 
-    return schedule_rows, rekap_rows, best_fitness, best_penalty, stopped_gen
+    max_day_used = max(days_used_set) if days_used_set else 0
+    total_active_days = len(days_used_set)
+
+    return schedule_rows, rekap_rows, best_fitness, best_penalty, best_hard_violations, stopped_gen, max_day_used, total_active_days
 
 
 # ==============================================================================
-# 3. ANTARMUKA PENGGUNA GRAFIS (GUI TKINTER)
+# 3. ANTARMUKA WEB MODERN DENGAN NICEGUI
 # ==============================================================================
-class PenjadwalanSidangApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("Optimasi Jadwal Sidang Proposal - Genetic Algorithm")
-        self.root.geometry("1360x760")
+dosen_codes, kode_to_nama, sessions, unique_dates = load_data()
+total_days_available = len(unique_dates)  # 15 Hari Kerja
 
-        try:
-            self.dosen_codes, self.kode_to_nama, self.sessions, self.unique_dates = load_data()
-        except Exception as e:
-            messagebox.showerror("Error Memuat Dataset", f"Gagal membaca file Excel:\n{e}")
-            self.root.destroy()
-            return
+state = {
+    "unavailability": [],      # List of {"kode": str, "hari": int, "sesi": int|None}
+    "all_schedule": [],
+    "rekap": [],
+    "fitness": 0.0,
+    "penalty": 0.0,
+    "hard_violations": 0,
+    "gen": 0,
+}
 
-        self.unavailability_list = []  # List of dict {"kode": str, "hari": int, "sesi": int|None}
-        self.all_schedule_rows = []
 
-        self._build_ui()
-        self.jalankan_optimasi()  # Langsung generate jadwal awal saat aplikasi dibuka
+@ui.page("/")
+def main_page():
+    ui.colors(primary="#1e40af", secondary="#0f766e", accent="#d97706", positive="#15803d")
 
-    def _build_ui(self):
-        # Style tabel
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Treeview", rowheight=26, font=("Segoe UI", 9))
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+    with ui.header().classes("bg-blue-900 text-white shadow-md px-6 py-3 flex items-center justify-between"):
+        with ui.row().classes("items-center gap-3"):
+            ui.icon("event_note", size="28px")
+            with ui.column().classes("gap-0"):
+                ui.label("Sistem Optimasi Jadwal Sidang Proposal").classes("text-lg font-bold leading-tight")
+                ui.label("Genetic Algorithm • Elastis 10–15 Hari • Durasi Dinamis (90 mnt / 45 mnt)").classes("text-xs text-blue-200")
+        status_badge = ui.badge("Siap", color="green").classes("text-sm px-3 py-1")
 
-        # Container Utama (Kiri: Panel Kontrol & Constraint, Kanan: Tabel Hasil)
-        main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
-        main_pane.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+    with ui.row().classes("w-full no-wrap gap-5 p-5 bg-slate-50 min-h-screen"):
 
-        # ================= PANEL KIRI =================
-        left_frame = ttk.Frame(main_pane, width=340)
-        main_pane.add(left_frame, weight=1)
+        # ================= SIDEBAR KIRI =================
+        with ui.column().classes("w-96 shrink-0 gap-4"):
 
-        # Box 1: Parameter GA
-        param_group = ttk.LabelFrame(left_frame, text=" 1. Parameter Genetic Algorithm ", padding=10)
-        param_group.pack(fill=tk.X, pady=(0, 10))
+            with ui.card().classes("w-full shadow-sm border border-slate-200"):
+                ui.label("1. Parameter Genetic Algorithm").classes("font-bold text-slate-800 text-base")
+                with ui.row().classes("w-full gap-3"):
+                    input_pop = ui.number("Populasi", value=120, min=20, max=500, step=10).classes("col")
+                    input_gen = ui.number("Max Generasi", value=500, min=50, max=2000, step=50).classes("col")
 
-        ttk.Label(param_group, text="Ukuran Populasi:").grid(row=0, column=0, sticky="w", pady=3)
-        self.var_pop = tk.IntVar(value=120)
-        ttk.Entry(param_group, textvariable=self.var_pop, width=10).grid(row=0, column=1, sticky="e", pady=3)
+            with ui.card().classes("w-full shadow-sm border border-slate-200"):
+                ui.label("2. Batasan Ketidaktersediaan Dosen").classes("font-bold text-slate-800 text-base")
+                ui.label("Jika banyak dosen berhalangan di Hari 1–10, jadwal otomatis meluas hingga Hari 15:").classes("text-xs text-slate-500 -mt-2")
 
-        ttk.Label(param_group, text="Maksimal Generasi:").grid(row=1, column=0, sticky="w", pady=3)
-        self.var_gen = tk.IntVar(value=500)
-        ttk.Entry(param_group, textvariable=self.var_gen, width=10).grid(row=1, column=1, sticky="e", pady=3)
+                dosen_opts = {k: f"{k} - {kode_to_nama[k]}" for k in dosen_codes}
+                sel_dosen = ui.select(dosen_opts, value=dosen_codes[0], label="Pilih Dosen").classes("w-full")
 
-        # Box 2: Panel Dinamis Ketidaktersediaan Dosen
-        unavail_group = ttk.LabelFrame(left_frame, text=" 2. Panel Ketidaktersediaan Dosen (Dinamis) ", padding=10)
-        unavail_group.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+                hari_opts = {}
+                for idx in range(total_days_available):
+                    tgl = pd.to_datetime(unique_dates.iloc[idx]["tanggal"]).strftime("%d %b %Y")
+                    hari_nm = str(unique_dates.iloc[idx]["hari"]).capitalize()
+                    hari_opts[idx + 1] = f"Hari {idx + 1} ({hari_nm}, {tgl})"
+                sel_hari = ui.select(hari_opts, value=1, label="Pilih Hari (Hari 1–15)").classes("w-full")
 
-        ttk.Label(unavail_group, text="Pilih Dosen:").pack(anchor="w")
-        dosen_options = [f"{k} - {self.kode_to_nama[k]}" for k in self.dosen_codes]
-        self.cb_dosen = ttk.Combobox(unavail_group, values=dosen_options, state="readonly")
-        self.cb_dosen.current(0)
-        self.cb_dosen.pack(fill=tk.X, pady=(2, 8))
+                sesi_opts = {0: "Semua Sesi (Seharian)", 1: "Slot/Sesi 1", 2: "Slot/Sesi 2", 3: "Slot/Sesi 3", 4: "Slot/Sesi 4"}
+                sel_sesi = ui.select(sesi_opts, value=0, label="Pilih Slot Sesi").classes("w-full")
 
-        ttk.Label(unavail_group, text="Pilih Hari (Hari ke-1 s/d 10):").pack(anchor="w")
-        total_days = math.ceil(len(self.sessions) / MAX_SESI_PER_HARI)
-        hari_options = []
-        for idx in range(total_days):
-            tgl = pd.to_datetime(self.unique_dates.iloc[idx]["tanggal"]).strftime("%d %b %Y")
-            hari_nm = str(self.unique_dates.iloc[idx]["hari"]).capitalize()
-            hari_options.append(f"Hari {idx + 1} ({hari_nm}, {tgl})")
-        self.cb_hari = ttk.Combobox(unavail_group, values=hari_options, state="readonly")
-        self.cb_hari.current(0)
-        self.cb_hari.pack(fill=tk.X, pady=(2, 8))
+                def add_constraint():
+                    sesi_val = None if sel_sesi.value == 0 else int(sel_sesi.value)
+                    entry = {"kode": sel_dosen.value, "hari": int(sel_hari.value), "sesi": sesi_val}
 
-        ttk.Label(unavail_group, text="Pilih Sesi:").pack(anchor="w")
-        sesi_options = ["Semua Sesi (Seharian)", "Sesi 1", "Sesi 2", "Sesi 3", "Sesi 4"]
-        self.cb_sesi = ttk.Combobox(unavail_group, values=sesi_options, state="readonly")
-        self.cb_sesi.current(0)
-        self.cb_sesi.pack(fill=tk.X, pady=(2, 8))
+                    # Validasi kapasitas terhadap total 60 slot (15 hari x 4 slot)
+                    jml_bimbing = sum(1 for s in sessions if s["pembimbing"] == entry["kode"])
+                    blocked_slots = set()
+                    for u in state["unavailability"] + [entry]:
+                        if u["kode"] == entry["kode"]:
+                            if u["sesi"] is None:
+                                for s in range(1, MAX_SESI_PER_HARI + 1):
+                                    blocked_slots.add((u["hari"], s))
+                            else:
+                                blocked_slots.add((u["hari"], u["sesi"]))
 
-        btn_frame = ttk.Frame(unavail_group)
-        btn_frame.pack(fill=tk.X, pady=(0, 8))
-        ttk.Button(btn_frame, text="+ Tambah Batasan", command=self.tambah_batasan).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
-        ttk.Button(btn_frame, text="Hapus Terpilih", command=self.hapus_batasan).pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(3, 0))
+                    total_kapasitas = total_days_available * MAX_SESI_PER_HARI
+                    sisa_slot = total_kapasitas - len(blocked_slots)
+                    if sisa_slot < jml_bimbing:
+                        ui.notify(
+                            f"Tidak valid! Dosen {entry['kode']} membimbing {jml_bimbing} sesi, sisa slot di 15 hari tinggal {sisa_slot}.",
+                            type="negative"
+                        )
+                        return
 
-        ttk.Label(unavail_group, text="Daftar Batasan Aktif:").pack(anchor="w")
-        self.listbox_unavail = tk.Listbox(unavail_group, height=8, font=("Segoe UI", 9))
-        self.listbox_unavail.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+                    if entry not in state["unavailability"]:
+                        state["unavailability"].append(entry)
+                        refresh_chips()
+                    else:
+                        ui.notify("Batasan tersebut sudah ada dalam daftar.", type="warning")
 
-        # Tombol Eksekusi Utama
-        self.btn_run = ttk.Button(
-            left_frame,
-            text="▶ JALANKAN OPTIMASI JADWAL (GA)",
-            command=self.jalankan_optimasi
-        )
-        self.btn_run.pack(fill=tk.X, ipady=8)
+                ui.button("+ Tambah Batasan", on_click=add_constraint, icon="add").props("outline color=primary").classes("w-full mt-2")
+                ui.separator().classes("my-2")
+                ui.label("Batasan Aktif:").classes("text-xs font-semibold text-slate-700")
 
-        # ================= PANEL KANAN =================
-        right_frame = ttk.Frame(main_pane)
-        main_pane.add(right_frame, weight=4)
+                chips_container = ui.column().classes("w-full gap-1 mt-1")
 
-        # Bar Status & Filter
-        top_bar = ttk.Frame(right_frame)
-        top_bar.pack(fill=tk.X, pady=(0, 8))
+                def refresh_chips():
+                    chips_container.clear()
+                    with chips_container:
+                        if not state["unavailability"]:
+                            ui.label("Belum ada batasan aktif (semua dosen tersedia).").classes("text-xs italic text-slate-400")
+                        for idx, item in enumerate(state["unavailability"]):
+                            sesi_lbl = "Seharian" if item["sesi"] is None else f"Slot {item['sesi']}"
+                            text_chip = f"{item['kode']} • {hari_opts[item['hari']]} ({sesi_lbl})"
 
-        self.lbl_status = ttk.Label(
-            top_bar,
-            text="Status: Menunggu optimasi...",
-            font=("Segoe UI", 10, "bold"),
-            foreground="#1a5fb4"
-        )
-        self.lbl_status.pack(side=tk.LEFT)
+                            def remove_item(i=idx):
+                                state["unavailability"].pop(i)
+                                refresh_chips()
 
-        filter_box = ttk.Frame(top_bar)
-        filter_box.pack(side=tk.RIGHT)
-        ttk.Label(filter_box, text="Filter Hari:").pack(side=tk.LEFT, padx=(0, 4))
-        self.cb_filter_hari = ttk.Combobox(
-            filter_box,
-            values=["Semua Hari"] + [f"Hari {i}" for i in range(1, total_days + 1)],
-            state="readonly",
-            width=12
-        )
-        self.cb_filter_hari.current(0)
-        self.cb_filter_hari.pack(side=tk.LEFT, padx=(0, 10))
-        self.cb_filter_hari.bind("<<ComboboxSelected>>", lambda e: self.render_tabel_jadwal())
+                            ui.chip(text_chip, removable=True, color="red-100", text_color="red-900", icon="block").on(
+                                "remove", remove_item
+                            ).classes("text-xs")
 
-        ttk.Label(filter_box, text="Filter Dosen:").pack(side=tk.LEFT, padx=(0, 4))
-        self.cb_filter_dosen = ttk.Combobox(
-            filter_box,
-            values=["Semua Dosen"] + self.dosen_codes,
-            state="readonly",
-            width=13
-        )
-        self.cb_filter_dosen.current(0)
-        self.cb_filter_dosen.pack(side=tk.LEFT)
-        self.cb_filter_dosen.bind("<<ComboboxSelected>>", lambda e: self.render_tabel_jadwal())
+                refresh_chips()
 
-        # Notebook (Tab 1: Tabel Jadwal Sidang, Tab 2: Tabel Rekap Beban Dosen)
-        notebook = ttk.Notebook(right_frame)
-        notebook.pack(fill=tk.BOTH, expand=True)
+            btn_run = ui.button("Jalankan Optimasi Jadwal", icon="play_arrow", color="primary").classes("w-full py-3 font-bold shadow-md")
 
-        # --- TAB 1: JADWAL SIDANG ---
-        tab_jadwal = ttk.Frame(notebook)
-        notebook.add(tab_jadwal, text="  Tabel Jadwal Sidang (40 Sesi)  ")
+        # ================= AREA KANAN =================
+        with ui.column().classes("flex-1 gap-4 min-w-0"):
 
-        cols_jadwal = ("hari_ke", "tanggal", "sesi", "waktu", "durasi", "jenis", "mahasiswa", "pembimbing", "penguji_1", "penguji_2")
-        self.tree_jadwal = ttk.Treeview(tab_jadwal, columns=cols_jadwal, show="headings")
+            with ui.row().classes("w-full gap-4"):
+                with ui.card().classes("flex-1 p-3 shadow-sm border-l-4 border-blue-700"):
+                    ui.label("Rentang Hari Terpakai").classes("text-xs text-slate-500 uppercase font-semibold")
+                    lbl_days_used = ui.label("10 Hari (Hari 1–10)").classes("text-lg font-bold text-slate-800")
+                    ui.label("40 Sesi • Maks 15 Hari Tersedia").classes("text-xs text-slate-500")
 
-        headers_jadwal = {
-            "hari_ke": ("Hari", 65),
-            "tanggal": ("Tanggal", 135),
-            "sesi": ("Sesi", 60),
-            "waktu": ("Waktu", 100),
-            "durasi": ("Durasi", 65),
-            "jenis": ("Jenis", 75),
-            "mahasiswa": ("Mahasiswa / Kelompok", 240),
-            "pembimbing": ("Dosen Pembimbing", 180),
-            "penguji_1": ("Dosen Penguji 1", 180),
-            "penguji_2": ("Dosen Penguji 2", 180),
-        }
-        for col, (title, width) in headers_jadwal.items():
-            self.tree_jadwal.heading(col, text=title)
-            self.tree_jadwal.column(col, width=width, anchor="w" if col in ("mahasiswa", "pembimbing", "penguji_1", "penguji_2") else "center")
+                with ui.card().classes("flex-1 p-3 shadow-sm border-l-4 border-emerald-600"):
+                    ui.label("Pelanggaran Hard Constraint").classes("text-xs text-slate-500 uppercase font-semibold")
+                    lbl_hard = ui.label("-").classes("text-lg font-bold text-emerald-700")
+                    lbl_gen = ui.label("Menunggu proses...").classes("text-xs text-slate-500")
 
-        self.tree_jadwal.tag_configure("kelompok", background="#eef6ff")
-        self.tree_jadwal.tag_configure("individu", background="#ffffff")
+                with ui.card().classes("flex-1 p-3 shadow-sm border-l-4 border-amber-500"):
+                    ui.label("Total Penalti & Fitness").classes("text-xs text-slate-500 uppercase font-semibold")
+                    lbl_penalty = ui.label("-").classes("text-lg font-bold text-amber-700")
+                    lbl_fitness = ui.label("Target penalti ideal = 0.0").classes("text-xs text-slate-500")
 
-        scroll_y1 = ttk.Scrollbar(tab_jadwal, orient=tk.VERTICAL, command=self.tree_jadwal.yview)
-        scroll_x1 = ttk.Scrollbar(tab_jadwal, orient=tk.HORIZONTAL, command=self.tree_jadwal.xview)
-        self.tree_jadwal.configure(yscrollcommand=scroll_y1.set, xscrollcommand=scroll_x1.set)
+            with ui.card().classes("w-full shadow-sm border border-slate-200 p-4"):
+                with ui.tabs().classes("w-full text-blue-900") as tabs:
+                    tab_jadwal = ui.tab("Tabel Jadwal Sidang", icon="calendar_month")
+                    tab_rekap = ui.tab("Rekapitulasi Beban Dosen", icon="groups")
 
-        scroll_y1.pack(side=tk.RIGHT, fill=tk.Y)
-        scroll_x1.pack(side=tk.BOTTOM, fill=tk.X)
-        self.tree_jadwal.pack(fill=tk.BOTH, expand=True)
+                with ui.tab_panels(tabs, value=tab_jadwal).classes("w-full pt-3"):
 
-        # --- TAB 2: REKAP BEBAN DOSEN ---
-        tab_rekap = ttk.Frame(notebook)
-        notebook.add(tab_rekap, text="  Rekapitulasi Beban Dosen  ")
+                    with ui.tab_panel(tab_jadwal).classes("p-0"):
+                        with ui.row().classes("w-full items-center justify-between mb-3 gap-3"):
+                            search_input = ui.input(placeholder="Cari mahasiswa / dosen...").props("dense outlined clearable").classes("w-64")
+                            with ui.row().classes("gap-2"):
+                                filter_hari = ui.select(
+                                    ["Semua Hari"] + [f"Hari {i}" for i in range(1, total_days_available + 1)],
+                                    value="Semua Hari",
+                                    label="Filter Hari"
+                                ).props("dense outlined").classes("w-36")
+                                filter_dosen = ui.select(
+                                    ["Semua Dosen"] + dosen_codes,
+                                    value="Semua Dosen",
+                                    label="Filter Dosen"
+                                ).props("dense outlined").classes("w-36")
 
-        cols_rekap = ("kode", "nama", "bimbing", "uji", "total")
-        self.tree_rekap = ttk.Treeview(tab_rekap, columns=cols_rekap, show="headings")
+                        columns_jadwal = [
+                            {"name": "hari_ke", "label": "Hari", "field": "hari_ke", "align": "center", "sortable": True},
+                            {"name": "tanggal", "label": "Tanggal", "field": "tanggal", "align": "left", "sortable": True},
+                            {"name": "sesi", "label": "Sesi", "field": "sesi", "align": "center"},
+                            {"name": "waktu", "label": "Waktu", "field": "waktu", "align": "center"},
+                            {"name": "durasi", "label": "Durasi", "field": "durasi", "align": "center"},
+                            {"name": "jenis", "label": "Jenis", "field": "jenis", "align": "center", "sortable": True},
+                            {"name": "mahasiswa", "label": "Mahasiswa / Kelompok", "field": "mahasiswa", "align": "left"},
+                            {"name": "pembimbing", "label": "Pembimbing", "field": "pembimbing", "align": "left"},
+                            {"name": "penguji_1", "label": "Penguji 1", "field": "penguji_1", "align": "left"},
+                            {"name": "penguji_2", "label": "Penguji 2", "field": "penguji_2", "align": "left"},
+                        ]
 
-        headers_rekap = {
-            "kode": ("Kode Dosen", 110),
-            "nama": ("Nama Lengkap Dosen", 280),
-            "bimbing": ("Jumlah Membimbing", 160),
-            "uji": ("Jumlah Menguji", 160),
-            "total": ("Total Kehadiran Sidang", 180),
-        }
-        for col, (title, width) in headers_rekap.items():
-            self.tree_rekap.heading(col, text=title)
-            self.tree_rekap.column(col, width=width, anchor="w" if col == "nama" else "center")
+                        table_jadwal = ui.table(
+                            columns=columns_jadwal,
+                            rows=[],
+                            row_key="id",
+                            pagination={"rowsPerPage": 12, "sortBy": "hari_ke"}
+                        ).classes("w-full")
 
-        self.tree_rekap.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+                        table_jadwal.add_slot("body-cell-hari_ke", """
+                            <q-td :props="props">
+                                Hari {{ props.value }}
+                            </q-td>
+                        """)
 
-    def tambah_batasan(self):
-        kode = self.cb_dosen.get().split(" - ")[0].strip()
-        hari_idx = self.cb_hari.current() + 1
-        sesi_idx = self.cb_sesi.current()  # 0 = Seharian, 1..4 = Sesi 1..4
-        sesi_val = None if sesi_idx == 0 else sesi_idx
+                        table_jadwal.add_slot("body-cell-jenis", """
+                            <q-td :props="props">
+                                <q-badge :color="props.value === 'Kelompok' ? 'blue-8' : 'teal-6'" class="q-px-sm q-py-xs">
+                                    {{ props.value }}
+                                </q-badge>
+                            </q-td>
+                        """)
 
-        entry = {"kode": kode, "hari": hari_idx, "sesi": sesi_val}
-        if entry in self.unavailability_list:
-            return
+                        def apply_table_filter():
+                            rows = state["all_schedule"]
+                            if filter_hari.value != "Semua Hari":
+                                target_hari = int(filter_hari.value.replace("Hari ", ""))
+                                rows = [r for r in rows if r["hari_ke"] == target_hari]
+                            if filter_dosen.value != "Semua Dosen":
+                                rows = [r for r in rows if filter_dosen.value in r["raw_dosen"]]
+                            table_jadwal.rows = rows
+                            table_jadwal.update()
 
-        self.unavailability_list.append(entry)
-        label_sesi = "Seharian" if sesi_val is None else f"Sesi {sesi_val}"
-        self.listbox_unavail.insert(tk.END, f"[{kode}] Tidak tersedia: Hari {hari_idx} ({label_sesi})")
+                        search_input.bind_value_to(table_jadwal, "filter")
+                        filter_hari.on_value_change(apply_table_filter)
+                        filter_dosen.on_value_change(apply_table_filter)
 
-    def hapus_batasan(self):
-        sel = self.listbox_unavail.curselection()
-        if not sel:
-            return
-        idx = sel[0]
-        self.listbox_unavail.delete(idx)
-        self.unavailability_list.pop(idx)
+                    with ui.tab_panel(tab_rekap).classes("p-0"):
+                        columns_rekap = [
+                            {"name": "kode", "label": "Kode", "field": "kode", "align": "center", "sortable": True},
+                            {"name": "nama", "label": "Nama Lengkap Dosen", "field": "nama", "align": "left", "sortable": True},
+                            {"name": "bimbing", "label": "Jumlah Membimbing", "field": "bimbing", "align": "center", "sortable": True},
+                            {"name": "uji", "label": "Jumlah Menguji", "field": "uji", "align": "center", "sortable": True},
+                            {"name": "total", "label": "Total Kehadiran", "field": "total", "align": "center", "sortable": True},
+                        ]
+                        table_rekap = ui.table(columns=columns_rekap, rows=[], row_key="kode").classes("w-full")
 
-    def jalankan_optimasi(self):
-        self.btn_run.config(state=tk.DISABLED)
-        self.lbl_status.config(text="Status: Sedang menjalankan Genetic Algorithm...", foreground="#c64600")
-        self.root.update_idletasks()
+        async def run_optimization_handler():
+            btn_run.disable()
+            status_badge.text = "Mengoptimasi..."
+            status_badge.props("color=orange")
 
-        unavailable_set = set()
-        for item in self.unavailability_list:
-            if item["sesi"] is None:
-                for s in range(1, MAX_SESI_PER_HARI + 1):
-                    unavailable_set.add((item["kode"], item["hari"], s))
+            unavailable_set = set()
+            for item in state["unavailability"]:
+                if item["sesi"] is None:
+                    for s in range(1, MAX_SESI_PER_HARI + 1):
+                        unavailable_set.add((item["kode"], item["hari"], s))
+                else:
+                    unavailable_set.add((item["kode"], item["hari"], item["sesi"]))
+
+            sched, rekap, fit, pen, hard_v, gen, max_day, active_days = await run.io_bound(
+                optimize_schedule,
+                dosen_codes,
+                kode_to_nama,
+                sessions,
+                unique_dates,
+                unavailable_set,
+                int(input_pop.value),
+                int(input_gen.value),
+            )
+
+            state["all_schedule"] = sched
+            state["rekap"] = rekap
+            state["fitness"] = fit
+            state["penalty"] = pen
+            state["hard_violations"] = hard_v
+            state["gen"] = gen
+
+            lbl_days_used.text = f"{active_days} Hari Aktif (s/d Hari {max_day})"
+            lbl_hard.text = f"{hard_v} Pelanggaran"
+            lbl_hard.classes(replace="text-lg font-bold text-emerald-700" if hard_v == 0 else "text-lg font-bold text-red-700")
+            lbl_gen.text = f"Selesai pada Generasi ke-{gen}"
+            lbl_penalty.text = f"Penalti: {pen:.1f}"
+            lbl_fitness.text = f"Nilai Fitness: {fit:.6f}"
+
+            apply_table_filter()
+            table_rekap.rows = rekap
+            table_rekap.update()
+
+            if hard_v == 0:
+                status_badge.text = f"Valid • Selesai di Hari {max_day}"
+                status_badge.props("color=green")
+                ui.notify(f"Jadwal valid ditemukan (rentang hingga Hari {max_day})!", type="positive")
             else:
-                unavailable_set.add((item["kode"], item["hari"], item["sesi"]))
+                status_badge.text = f"Peringatan ({hard_v} Bentrok)"
+                status_badge.props("color=red")
+                ui.notify(f"Terdapat {hard_v} bentrok batasan karena constraint terlalu padat.", type="warning")
 
-        schedule_rows, rekap_rows, best_fitness, best_penalty, stopped_gen = optimize_schedule(
-            self.dosen_codes,
-            self.kode_to_nama,
-            self.sessions,
-            self.unique_dates,
-            unavailable_set,
-            pop_size=self.var_pop.get(),
-            generations=self.var_gen.get(),
-        )
+            btn_run.enable()
 
-        self.all_schedule_rows = schedule_rows
-        self.render_tabel_jadwal()
-        self.render_tabel_rekap(rekap_rows)
-
-        status_color = "#26a269" if best_penalty == 0 else "#c64600"
-        self.lbl_status.config(
-            text=f"Selesai (Gen {stopped_gen}) | Fitness: {best_fitness:.4f} | Total Penalti: {best_penalty:.1f}",
-            foreground=status_color
-        )
-        self.btn_run.config(state=tk.NORMAL)
-
-    def render_tabel_jadwal(self):
-        for item in self.tree_jadwal.get_children():
-            self.tree_jadwal.delete(item)
-
-        filter_hari = self.cb_filter_hari.get()
-        filter_dosen = self.cb_filter_dosen.get()
-
-        for row in self.all_schedule_rows:
-            if filter_hari != "Semua Hari" and row["hari_ke"] != filter_hari:
-                continue
-            if filter_dosen != "Semua Dosen" and filter_dosen not in row["raw_dosen"]:
-                continue
-
-            tag = "kelompok" if row["jenis"] == "Kelompok" else "individu"
-            self.tree_jadwal.insert(
-                "",
-                tk.END,
-                values=(
-                    row["hari_ke"],
-                    row["tanggal"],
-                    row["sesi"],
-                    row["waktu"],
-                    row["durasi"],
-                    row["jenis"],
-                    row["mahasiswa"],
-                    row["pembimbing"],
-                    row["penguji_1"],
-                    row["penguji_2"],
-                ),
-                tags=(tag,)
-            )
-
-    def render_tabel_rekap(self, rekap_rows):
-        for item in self.tree_rekap.get_children():
-            self.tree_rekap.delete(item)
-
-        for r in rekap_rows:
-            self.tree_rekap.insert(
-                "",
-                tk.END,
-                values=(r["kode"], r["nama"], r["bimbing"], r["uji"], r["total"])
-            )
+        btn_run.on_click(run_optimization_handler)
+        ui.timer(0.2, run_optimization_handler, once=True)
 
 
-if __name__ == "__main__":
-    root = tk.Tk()
-    app = PenjadwalanSidangApp(root)
-    root.mainloop()
+ui.run(title="Optimasi Jadwal Sidang - NiceGUI", port=8080, reload=False)
