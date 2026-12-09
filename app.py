@@ -5,6 +5,7 @@ from backend import (
     MAX_SESI_PER_HARI,
     load_data,
     optimize_schedule_ga,
+    optimize_schedule_greedy_pso,
     optimize_schedule_sa,
 )
 
@@ -31,7 +32,7 @@ def start_app():
                 ui.icon("event_note", size="28px")
                 with ui.column().classes("gap-0"):
                     ui.label("Sistem Optimasi Jadwal Sidang Proposal").classes("text-lg font-bold leading-tight")
-                    ui.label("Simulated Annealing & Genetic Algorithm • Elastis 10–15 Hari • Durasi Dinamis (90 mnt / 45 mnt)").classes(
+                    ui.label("Simulated Annealing, Genetic Algorithm & Greedy-PSO • Elastis 10–15 Hari • Durasi Dinamis (90 mnt / 45 mnt)").classes(
                         "text-xs text-blue-200"
                     )
             status_badge = ui.badge("Siap", color="green").classes("text-sm px-3 py-1")
@@ -44,7 +45,11 @@ def start_app():
                 with ui.card().classes("w-full shadow-sm border border-slate-200"):
                     ui.label("1. Algoritma & Parameter").classes("font-bold text-slate-800 text-base")
                     sel_algo = ui.select(
-                        {"sa": "Simulated Annealing (SA)", "ga": "Genetic Algorithm (GA)"},
+                        {
+                            "sa": "Simulated Annealing (SA)",
+                            "ga": "Genetic Algorithm (GA)",
+                            "greedy_pso": "Greedy + PSO (Hybrid)",
+                        },
                         value="sa",
                         label="Pilih Algoritma",
                     ).classes("w-full")
@@ -62,6 +67,16 @@ def start_app():
                     with ui.row().classes("w-full gap-3").bind_visibility_from(sel_algo, "value", value="ga"):
                         input_pop = ui.number("Populasi", value=120, min=20, max=500, step=10).classes("col")
                         input_gen = ui.number("Max Generasi", value=500, min=50, max=2000, step=50).classes("col")
+
+                    # Parameter Greedy-PSO
+                    with ui.column().classes("w-full gap-2").bind_visibility_from(sel_algo, "value", value="greedy_pso"):
+                        with ui.row().classes("w-full gap-3"):
+                            input_particles = ui.number("Jumlah Partikel", value=40, min=10, max=200, step=5).classes("col")
+                            input_pso_iter = ui.number("Max Iterasi", value=150, min=20, max=1000, step=10).classes("col")
+                        with ui.row().classes("w-full gap-3"):
+                            input_w = ui.number("Inertia (w)", value=0.70, min=0.10, max=1.20, step=0.05, format="%.2f").classes("col")
+                            input_c1 = ui.number("Kognitif (c1)", value=1.50, min=0.10, max=3.00, step=0.10, format="%.2f").classes("col")
+                            input_c2 = ui.number("Sosial (c2)", value=1.50, min=0.10, max=3.00, step=0.10, format="%.2f").classes("col")
 
                 with ui.card().classes("w-full shadow-sm border border-slate-200"):
                     ui.label("2. Batasan Ketidaktersediaan Dosen").classes("font-bold text-slate-800 text-base")
@@ -265,7 +280,12 @@ def start_app():
 
             async def run_optimization_handler():
                 btn_run.disable()
-                algo_name = "SA" if sel_algo.value == "sa" else "GA"
+                algo_labels = {
+                    "sa": "SA",
+                    "ga": "GA",
+                    "greedy_pso": "Greedy-PSO",
+                }
+                algo_name = algo_labels.get(sel_algo.value, sel_algo.value)
                 status_badge.text = f"Mengoptimasi ({algo_name})..."
                 status_badge.props("color=orange")
 
@@ -289,6 +309,20 @@ def start_app():
                         float(input_alpha.value),
                         int(input_iter.value),
                         float(input_tmin.value),
+                    )
+                elif sel_algo.value == "greedy_pso":
+                    result = await run.io_bound(
+                        optimize_schedule_greedy_pso,
+                        dosen_codes,
+                        kode_to_nama,
+                        sessions,
+                        unique_dates,
+                        unavailable_set,
+                        int(input_particles.value),
+                        int(input_pso_iter.value),
+                        float(input_w.value),
+                        float(input_c1.value),
+                        float(input_c2.value),
                     )
                 else:
                     result = await run.io_bound(
