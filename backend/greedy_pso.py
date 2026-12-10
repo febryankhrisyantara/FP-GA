@@ -16,6 +16,8 @@ from backend.common import (
 )
 
 
+# Menyusun satu urutan jadwal awal secara Greedy dengan mendahulukan sesi kelompok dan pembimbing dengan slot tersedia paling sedikit.
+# Setiap sesi ditempatkan ke slot kosong dengan estimasi penalti terkecil, lalu sisa slot diisi indeks kosong (dummy).
 def build_greedy_order(sessions, total_days, unavailable_set):
     num_sessions = len(sessions)
     total_slots = total_days * MAX_SESI_PER_HARI
@@ -103,6 +105,8 @@ def build_greedy_order(sessions, total_days, unavailable_set):
     return order
 
 
+# Memperbaiki urutan jadwal jika ada sesi yang menempatkan dosen pembimbing pada slot saat ia berhalangan (unavailable_set).
+# Sesi yang bentrok ditukar (swap) ke slot lain yang valid tanpa merusak ketersediaan pembimbing di slot tujuan bila memungkinkan.
 def repair_pembimbing_order(order, sessions, unavailable_set):
     repaired = list(order)
     if not unavailable_set:
@@ -155,6 +159,8 @@ def repair_pembimbing_order(order, sessions, unavailable_set):
     return repaired
 
 
+# Memilih 2 dosen penguji untuk setiap sesi aktif secara Greedy (bukan pembimbing sesi tersebut) berdasarkan urutan jadwal yang sudah terbentuk.
+# Kandidat dipilih dari skor penalti terendah terkait pemerataan beban menguji, ketersediaan, batas maksimal 2 sesi/hari, dan sesi berturut-turut.
 def assign_examiners_greedy(order, sessions, dosen_codes, unavailable_set, total_days):
     num_sessions = len(sessions)
     examiners = [None] * num_sessions
@@ -214,6 +220,8 @@ def assign_examiners_greedy(order, sessions, dosen_codes, unavailable_set, total
     return examiners
 
 
+# Mengonversi urutan jadwal diskrit (order) menjadi vektor bilangan desimal dalam rentang [0, 1] (Random-Key) agar dapat diproses oleh PSO.
+# Item di slot lebih awal diberi nilai key lebih kecil sehingga pengurutannya kembali menghasilkan jadwal yang sama.
 def _order_to_random_key(order):
     total_slots = len(order)
     key = np.empty(total_slots, dtype=np.float64)
@@ -222,6 +230,8 @@ def _order_to_random_key(order):
     return key
 
 
+# Menjalankan orkestrasi utama Hybrid Greedy + PSO mulai dari inisialisasi populasi partikel hingga iterasi evaluasi, pembaruan pBest/gBest, dan update kecepatan/posisi.
+# Setelah mencapai penalti 0 atau batas iterasi maksimal, solusi terbaik dikonversi menjadi tabel jadwal final dan rekap beban dosen.
 def optimize_schedule_greedy_pso(
     dosen_codes,
     kode_to_nama,
