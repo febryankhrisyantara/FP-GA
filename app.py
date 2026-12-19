@@ -3,10 +3,13 @@ from nicegui import run, ui
 
 from backend import (
     MAX_SESI_PER_HARI,
+    build_csv_template,
+    check_dosen_capacity,
     load_data,
     optimize_schedule_ga,
     optimize_schedule_greedy_pso,
     optimize_schedule_sa,
+    parse_unavailability_csv,
 )
 
 
@@ -107,19 +110,10 @@ def start_app():
                         sesi_val = None if sel_sesi.value == 0 else int(sel_sesi.value)
                         entry = {"kode": sel_dosen.value, "hari": int(sel_hari.value), "sesi": sesi_val}
 
-                        jml_bimbing = sum(1 for s in sessions if s["pembimbing"] == entry["kode"])
-                        blocked_slots = set()
-                        for u in state["unavailability"] + [entry]:
-                            if u["kode"] == entry["kode"]:
-                                if u["sesi"] is None:
-                                    for s in range(1, MAX_SESI_PER_HARI + 1):
-                                        blocked_slots.add((u["hari"], s))
-                                else:
-                                    blocked_slots.add((u["hari"], u["sesi"]))
-
-                        total_kapasitas = total_days_available * MAX_SESI_PER_HARI
-                        sisa_slot = total_kapasitas - len(blocked_slots)
-                        if sisa_slot < jml_bimbing:
+                        is_valid, jml_bimbing, sisa_slot = check_dosen_capacity(
+                            entry, state["unavailability"], sessions, total_days_available
+                        )
+                        if not is_valid:
                             ui.notify(
                                 f"Tidak valid! Dosen {entry['kode']} membimbing {jml_bimbing} sesi, sisa slot di 15 hari tinggal {sisa_slot}.",
                                 type="negative",
@@ -135,12 +129,90 @@ def start_app():
                     ui.button("+ Tambah Batasan", on_click=add_constraint, icon="add").props("outline color=primary").classes(
                         "w-full mt-2"
                     )
+
                     ui.separator().classes("my-2")
-                    ui.label("Batasan Aktif:").classes("text-xs font-semibold text-slate-700")
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("Import Batasan dari CSV").classes("text-xs font-semibold text-slate-700")
+                        ui.button(
+                            "Template CSV",
+                            icon="download",
+                            on_click=lambda: ui.download(
+                                build_csv_template(dosen_codes, kode_to_nama),
+                                "template_batasan_dosen.csv",
+                            ),
+                        ).props("flat dense size=sm color=primary")
+
+                    ui.label('Kolom: "No.", "Dosen", "Hari Tidak Tersedia" (contoh: Senin, Rabu atau Hari 1, Hari 3)').classes(
+                        "text-[11px] text-slate-500 -mt-1"
+                    )
+
+                    async def handle_csv_upload(e):
+                        csv_bytes = await e.file.read()
+                        result = parse_unavailability_csv(
+                            csv_bytes=csv_bytes,
+                            dosen_codes=dosen_codes,
+                            kode_to_nama=kode_to_nama,
+                            unique_dates=unique_dates,
+                            sessions=sessions,
+                            existing_unavailability=state["unavailability"],
+                        )
+                        e.sender.reset()
+
+                        if result["errors"]:
+                            for err_msg in result["errors"]:
+                                ui.notify(err_msg, type="negative")
+                            return
+
+                        added_count = len(result["added"])
+                        if added_count > 0:
+                            state["unavailability"].extend(result["added"])
+                            refresh_chips()
+                            msg = f"Berhasil mengimpor {added_count} batasan dari CSV."
+                            if result["skipped_duplicates"] > 0:
+                                msg += f" ({result['skipped_duplicates']} duplikat dilewati)"
+                            ui.notify(msg, type="positive")
+                        elif result["skipped_duplicates"] > 0:
+                            ui.notify(
+                                f"Semua {result['skipped_duplicates']} batasan dari CSV sudah ada dalam daftar.",
+                                type="info",
+                            )
+                        else:
+                            ui.notify("Tidak ada batasan baru yang ditambahkan dari CSV.", type="warning")
+
+                        for warn_msg in result["warnings"][:5]:
+                            ui.notify(warn_msg, type="warning", timeout=6000)
+                        if len(result["warnings"]) > 5:
+                            ui.notify(
+                                f"Terdapat {len(result['warnings']) - 5} peringatan lainnya.",
+                                type="warning",
+                            )
+
+                    ui.upload(
+                        label="Pilih atau tarik file CSV",
+                        auto_upload=True,
+                        max_file_size=1_000_000,
+                        on_upload=handle_csv_upload,
+                    ).props('accept=".csv,text/csv" flat bordered').classes("w-full")
+
+                    ui.separator().classes("my-2")
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("Batasan Aktif:").classes("text-xs font-semibold text-slate-700")
+
+                        def clear_all_constraints():
+                            state["unavailability"].clear()
+                            refresh_chips()
+                            ui.notify("Semua batasan telah dihapus.", type="info")
+
+                        btn_clear_all = ui.button(
+                            "Hapus Semua",
+                            icon="delete_sweep",
+                            on_click=clear_all_constraints,
+                        ).props("flat dense size=sm color=negative")
 
                     chips_container = ui.column().classes("w-full gap-1 mt-1")
 
                     def refresh_chips():
+                        btn_clear_all.set_visibility(len(state["unavailability"]) > 0)
                         chips_container.clear()
                         with chips_container:
                             if not state["unavailability"]:
